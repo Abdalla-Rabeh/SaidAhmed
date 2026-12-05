@@ -1,4 +1,4 @@
-let isMuted = false;
+let isMuted = true; // Start muted to satisfy browser autoplay policy; user can unmute
 let likedVideos = JSON.parse(localStorage.getItem('likedVideos') || '[]');
 
 /**
@@ -36,7 +36,7 @@ function initReels() {
                     playsinline 
                     preload="metadata"
                     poster="${posterUrl}"
-                    muted="${isMuted}">
+                    muted>
                     <source data-src="${videoUrl}" type="video/mp4">
                 </video>
                 <div class="reel-play-indicator">
@@ -72,11 +72,11 @@ function initReels() {
 
         videoEl.addEventListener('click', () => {
             if (videoEl.paused) {
-                videoEl.play();
-                icon.className = 'fas fa-play';
+                videoEl.play().catch(() => {});
+                icon.className = 'fas fa-pause';
             } else {
                 videoEl.pause();
-                icon.className = 'fas fa-pause';
+                icon.className = 'fas fa-play';
             }
             
             // Flash indicator
@@ -129,36 +129,72 @@ function setupNavigationArrow() {
 }
 
 /**
+ * Safely play a video — wait for enough data before calling play()
+ * to avoid the race condition between load() and play().
+ */
+function safePlay(video) {
+    video.muted = isMuted;
+
+    // If the video already has data ready, play immediately
+    if (video.readyState >= 3) { // HAVE_FUTURE_DATA or HAVE_ENOUGH_DATA
+        video.play().catch(() => {});
+        return;
+    }
+
+    // Otherwise wait for canplay before calling play()
+    const onCanPlay = () => {
+        // Only play if this reel is still visible (observer may have paused it already)
+        if (!video.paused || video._shouldPlay) {
+            video.play().catch(() => {});
+        }
+        video._shouldPlay = false;
+    };
+
+    video._shouldPlay = true;
+    video.addEventListener('canplay', onCanPlay, { once: true });
+}
+
+/**
  * Intersection Observer for Auto-play/Pause
  */
 function setupObserver() {
-    const options = {
-        threshold: 0.6
-    };
+    // Use a debounce map to avoid rapid fire play/pause during snap animation
+    const debounceTimers = new WeakMap();
 
     const observer = new IntersectionObserver((entries) => {
         entries.forEach(entry => {
             const video = entry.target.querySelector('video');
             const source = video.querySelector('source');
 
+            // Clear any pending debounce for this video
+            if (debounceTimers.has(video)) {
+                clearTimeout(debounceTimers.get(video));
+                debounceTimers.delete(video);
+            }
+
             if (entry.isIntersecting) {
-                // Lazy load source if not set
-                if (!source.src) {
-                    source.src = source.getAttribute('data-src');
-                    video.load();
-                }
-                
-                video.muted = isMuted;
-                video.play().catch(e => console.log("Play blocked", e));
-                
-                // Update URL for sharing current view (Optional but professional)
-                const videoId = entry.target.id.replace('reel-', '');
-                history.replaceState(null, '', `?v=${videoId}`);
+                // Debounce the play call slightly to let snap animation settle
+                const timer = setTimeout(() => {
+                    // Lazy load source if not set yet
+                    if (!source.src || source.src === window.location.href) {
+                        source.src = source.getAttribute('data-src');
+                        video.load();
+                    }
+
+                    safePlay(video);
+
+                    // Update URL for sharing current view
+                    const videoId = entry.target.id.replace('reel-', '');
+                    history.replaceState(null, '', `?v=${videoId}`);
+                }, 150); // 150ms debounce — enough to survive a snap overshoot
+
+                debounceTimers.set(video, timer);
             } else {
+                video._shouldPlay = false;
                 video.pause();
             }
         });
-    }, options);
+    }, { threshold: 0.75 }); // Raised from 0.6 → 0.75 so snap overshoots don't trigger play
 
     document.querySelectorAll('.reel-item').forEach(item => observer.observe(item));
 }
@@ -170,7 +206,7 @@ function setupMuteControl() {
     const muteBtn = document.getElementById('reelsMute');
     if (!muteBtn) return;
 
-    // Set initial icon
+    // Set initial icon to match initial muted state (muted = true)
     const icon = muteBtn.querySelector('i');
     icon.className = isMuted ? 'fas fa-volume-mute' : 'fas fa-volume-up';
 
